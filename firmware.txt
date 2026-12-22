@@ -1,0 +1,256 @@
+#include <Wire.h>
+
+const byte SENSOR = 0x77;
+const byte CHIP_ID = 0xD0;
+const byte CALIBRATION = 0x88;
+const byte CONTROL = 0xF4;
+const byte CONFIG = 0xF5;
+const byte DATA = 0xF7;
+const byte FILTER_X4 = 0x08;
+const byte MEASURE_ALWAYS = 0x2F;
+
+const byte LED = PIN_PA6;
+const byte BUZZER_A = PIN_PA3;
+const byte BUZZER_B = PIN_PA7;
+
+uint16_t t1, p1;
+int16_t t2, t3, p2, p3, p4, p5, p6, p7, p8, p9;
+long tempFine;
+
+long groundPressure;
+long groundKelvinTenths;
+long lowestPressure;
+long lastPressure;
+int secondsStill = 0;
+int loopCount = 0;
+
+void setup() {
+  pinMode(LED, OUTPUT);
+  pinMode(BUZZER_A, OUTPUT);
+  pinMode(BUZZER_B, OUTPUT);
+  Wire.begin();
+
+  if (readByte(CHIP_ID) != 0x58) {
+    blinkForever();
+  }
+
+  readCalibration();
+  writeByte(CONFIG, FILTER_X4);
+  writeByte(CONTROL, MEASURE_ALWAYS);
+  delay(100);
+
+  groundPressure = averagePressure(20);
+  groundKelvinTenths = tempFine / 512 + 2732;
+  lowestPressure = groundPressure;
+  lastPressure = groundPressure;
+
+  beep(200);
+}
+
+void loop() {
+  long pressure = readPressure();
+
+  if (pressure < lowestPressure) {
+    lowestPressure = pressure;
+  }
+
+  loopCount++;
+  if (loopCount == 50) {
+    loopCount = 0;
+    checkIfLanded(pressure);
+  }
+
+  if (secondsStill >= 5) {
+    beepNumberForever(heightInMetres(lowestPressure));
+  }
+
+  delay(20);
+}
+
+void checkIfLanded(long pressure) {
+  bool wentUp = groundPressure - lowestPressure > 120;
+  bool notMoving = abs(pressure - lastPressure) < 12;
+
+  if (wentUp && notMoving) {
+    secondsStill++;
+  } else {
+    secondsStill = 0;
+  }
+
+  lastPressure = pressure;
+}
+
+int heightInMetres(long pressure) {
+  long scaleHeight = groundKelvinTenths * 2926 / 1000;
+  long drop = groundPressure - pressure;
+
+  long decimetres = scaleHeight * drop * 10 / groundPressure;
+  decimetres += decimetres * drop / (2 * groundPressure);
+
+  return (decimetres + 5) / 10;
+}
+
+void beepNumberForever(int number) {
+  int digits[5];
+  int count = 0;
+
+  do {
+    digits[count] = number % 10;
+    number = number / 10;
+    count++;
+  } while (number > 0);
+
+  while (true) {
+    for (int i = count - 1; i >= 0; i--) {
+      beepDigit(digits[i]);
+      delay(1000);
+    }
+    delay(3000);
+  }
+}
+
+void beepDigit(int digit) {
+  if (digit == 0) {
+    beep(800);
+    return;
+  }
+
+  for (int i = 0; i < digit; i++) {
+    beep(150);
+    delay(250);
+  }
+}
+
+void beep(int ms) {
+  digitalWriteFast(LED, HIGH);
+
+  for (int i = 0; i < ms * 4; i++) {
+    digitalWriteFast(BUZZER_A, HIGH);
+    digitalWriteFast(BUZZER_B, LOW);
+    delayMicroseconds(125);
+    digitalWriteFast(BUZZER_A, LOW);
+    digitalWriteFast(BUZZER_B, HIGH);
+    delayMicroseconds(125);
+  }
+
+  digitalWriteFast(BUZZER_B, LOW);
+  digitalWriteFast(LED, LOW);
+}
+
+void blinkForever() {
+  while (true) {
+    digitalWriteFast(LED, HIGH);
+    delay(100);
+    digitalWriteFast(LED, LOW);
+    delay(100);
+  }
+}
+
+long averagePressure(int samples) {
+  long total = 0;
+
+  for (int i = 0; i < samples; i++) {
+    total += readPressure();
+    delay(50);
+  }
+
+  return total / samples;
+}
+
+long readPressure() {
+  Wire.beginTransmission(SENSOR);
+  Wire.write(DATA);
+  Wire.endTransmission();
+  Wire.requestFrom(SENSOR, (byte)6);
+
+  long rawPressure = readRaw20();
+  long rawTemp = readRaw20();
+
+  updateTempFine(rawTemp);
+  return compensatePressure(rawPressure);
+}
+
+void updateTempFine(long raw) {
+  long a = (((raw >> 3) - 2L * t1) * t2) >> 11;
+  long b = (raw >> 4) - t1;
+  b = (((b * b) >> 12) * t3) >> 14;
+  tempFine = a + b;
+}
+
+long compensatePressure(long raw) {
+  long a = (tempFine >> 1) - 64000;
+  long square = (a >> 2) * (a >> 2);
+
+  long b = (square >> 11) * p6 + ((a * p5) << 1);
+  b = (b >> 2) + p4 * 65536L;
+
+  a = (((p3 * (square >> 13)) >> 3) + ((p2 * a) >> 1)) >> 18;
+  a = ((32768 + a) * p1) >> 15;
+
+  if (a == 0) {
+    return groundPressure;
+  }
+
+  unsigned long p = ((unsigned long)(1048576 - raw) - (b >> 12)) * 3125;
+  if (p < 0x80000000) {
+    p = (p << 1) / a;
+  } else {
+    p = (p / a) * 2;
+  }
+
+  long c = (p9 * (long)(((p >> 3) * (p >> 3)) >> 13)) >> 12;
+  long d = ((long)(p >> 2) * p8) >> 13;
+  return (long)p + ((c + d + p7) >> 4);
+}
+
+void readCalibration() {
+  Wire.beginTransmission(SENSOR);
+  Wire.write(CALIBRATION);
+  Wire.endTransmission();
+  Wire.requestFrom(SENSOR, (byte)24);
+
+  t1 = readUnsigned16();
+  t2 = readSigned16();
+  t3 = readSigned16();
+  p1 = readUnsigned16();
+  p2 = readSigned16();
+  p3 = readSigned16();
+  p4 = readSigned16();
+  p5 = readSigned16();
+  p6 = readSigned16();
+  p7 = readSigned16();
+  p8 = readSigned16();
+  p9 = readSigned16();
+}
+
+uint16_t readUnsigned16() {
+  uint16_t low = Wire.read();
+  uint16_t high = Wire.read();
+  return low | (high << 8);
+}
+
+int16_t readSigned16() {
+  return readUnsigned16();
+}
+
+long readRaw20() {
+  long high = Wire.read();
+  long middle = Wire.read();
+  long low = Wire.read();
+  return (high << 12) | (middle << 4) | (low >> 4);
+}
+
+byte readByte(byte reg) {
+  Wire.beginTransmission(SENSOR);
+  Wire.write(reg);
+  Wire.endTransmission();
+  Wire.requestFrom(SENSOR, (byte)1);
+  return Wire.read();
+}
+
+void writeByte(byte reg, byte value) {
+  Wire.beginTransmission(SENSOR);
+  Wire.write(reg);
+  Wire.write(value);
+  Wire.endTransmission();
+}
